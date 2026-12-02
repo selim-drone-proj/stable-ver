@@ -104,20 +104,28 @@ ROS 2: `/station/fix_0N/sample`, `/health/fix_0N`, `/health/gw_01`. `--ros` 는 
 export ODOR_INGEST_TOKEN=<서버 장비 토큰>
 odor-gateway --port /dev/ttyUSB0 --stations stations.yaml --forward-url http://<서버>:8090/api/ingest --forward-dry-run  # 서버는 검증만
 odor-gateway --port /dev/ttyUSB0 --stations stations.yaml --forward-url http://<서버>:8090/api/ingest                    # 실제 적재
+# 서버에 weather 장비가 등록된 뒤: 온습도도 보냄 / VOC·미세먼지 칸이 생긴 뒤: NH3·H2S 없이도 보냄
+odor-gateway ... --forward-weather-ids fix_01=FX-01,fix_02=FX-02,fix_03=FX-03,fix_04=FX-04,mob_01=DX-01 --forward-extra-only
 ```
 
 | 게이트웨이 기록 | 서버 레코드 | 변환 |
 |---|---|---|
-| `odor_sample` (드론) | `odor` `DX-01` | NH3, H2S ppm x 1000 -> ppb, `so2_ppb` null, 위치 lat/lon, `alt_m` = 이륙점 기준 고도 |
+| `odor_sample` (드론) | `odor` `DX-01` | NH3, H2S ppm x 1000 -> ppb, `so2_ppb` null, `tvoc_ppb`, `eco2_ppm`, 위치 lat/lon, `alt_m` = 이륙점 기준 고도 |
 | | `battery` `DRN-01` | `voltage_v` 만 (나머지 null) |
-| `station_sample` | `odor` `FX-01` ~ `FX-04` | NH3, H2S ppb, `stations.yaml` 설치 좌표 |
+| | `weather` (`--forward-weather-ids` 의 `mob_01`) | BME688 `temp_c`, `humidity_pct`, `pressure_hpa`, 위치 |
+| `station_sample` | `odor` `FX-01` ~ `FX-04` | NH3, H2S ppb, `voc_index`, `nox_index`, `pm1_0_ugm3`, `pm2_5_ugm3`, `pm10_ugm3`, `stations.yaml` 설치 좌표 |
+| | `weather` (`--forward-weather-ids` 의 `fix_0N`) | SHT31 `temp_c`, `humidity_pct`, 설치 좌표 |
 | `device_health` | 보내지 않음 | |
 
-- TVOC, eCO2, BME688, PM, flags 는 서버에 받을 칸이 없어 보내지 않습니다. 원본은 `gateway_*.jsonl` 에 남습니다.
+- VOC, 미세먼지 칸(`tvoc_ppb` 등)은 2026-12-02 서버 변경 요청 중입니다. 서버에 칸이 생기기 전에는 서버가 무시하므로 미리 보내도 NH3·H2S 적재에는 영향이 없습니다.
+  NH3·H2S 가 없고 이 칸만 있는 레코드는 `--forward-extra-only` 일 때만 보냅니다 (칸이 없으면 '측정값이 하나도 없다' 로 거절되므로).
+- 온습도(`weather`)는 서버에 weather 장비로 등록된 ID 만 받습니다 (2026-12-02 기준 `WX-01` 만). `--forward-weather-ids` 로 켠 장비만 보냅니다.
+- 무효 flag 가 선 값은 그 칸만 뺍니다 (`VOC_INVALID` -> VOC, `PM_INVALID` -> 미세먼지, `TH_INVALID` -> weather). 가스 예열 중에도 온습도는 보냅니다.
+- 가스저항, NH3/H2S 원신호, flags 는 서버에 받을 칸이 없어 보내지 않습니다. 원본은 `gateway_*.jsonl` 에 남습니다.
 - 예열, 영점 보정, 퍼지, 가짜(SIMULATED) 데이터는 보내지 않습니다. `--forward-dry-run` 일 때만 형식 확인용으로 모두 보냅니다.
 - 보낼 레코드는 `<out>/forward_spool.jsonl` 에 먼저 쌓고, 서버가 받으면 지웁니다. 네트워크가 끊기거나 토큰이 틀리면 남겨 두고
   5 초 ~ 60 초 간격으로 다시 보냅니다 (게이트웨이를 다시 켜도 이어서 보냄). 서버가 같은 (장비, 시각)을 중복으로 건너뛰므로 다시 보내도 안전합니다.
-- 서버가 거절한 레코드(미등록 장비 등)는 이유와 함께 `<out>/forward_rejected.jsonl` 로 옮깁니다. 현재 서버에 `FX-04` 가 등록되어 있지 않습니다.
+- 서버가 거절한 레코드(미등록 장비 등)는 이유와 함께 `<out>/forward_rejected.jsonl` 로 옮깁니다. 2026-12-02 기준 `FX-01` ~ `FX-04` 모두 odor 장비로 등록되어 있습니다.
 - 전송 현황은 게이트웨이 상태 기록(`gw_01` 의 message: `fwd_accepted`, `fwd_pending`, `fwd_err` 등)에 10 초마다 남습니다.
 
 ## 5. 시험

@@ -74,7 +74,7 @@ def server():
 def test_mobile_to_odor_and_battery():
     odor, batt = to_server_records(rec_from(lc.TYPE_MOBILE, 1, MOBILE))
     assert odor == {"kind": "odor", "sensor_id": "DX-01", "ts": "2026-10-10T05:12:33.000Z",
-                    "nh3_ppb": 830.0, "h2s_ppb": 21.0, "so2_ppb": None,
+                    "nh3_ppb": 830.0, "h2s_ppb": 21.0, "so2_ppb": None, "tvoc_ppb": 240.0, "eco2_ppm": 520.0,
                     "lat": 35.8243715, "lon": 127.1486021, "alt_m": 20.1}
     assert batt["kind"] == "battery" and batt["drone_id"] == "DRN-01" and batt["voltage_v"] == 23.4
     assert batt["coulomb_ah"] is None and batt["lat"] == 35.8243715
@@ -85,6 +85,60 @@ def test_station_uses_install_coordinates():
     (r,) = to_server_records(rec_from(lc.TYPE_SAMPLE, 2, {"nh3_ppm": 1.84, "h2s_ppm": 0.031, "flags": 0}, st))
     assert r == {"kind": "odor", "sensor_id": "FX-02", "ts": "2026-10-10T05:12:33.000Z",
                  "nh3_ppb": 1840.0, "h2s_ppb": 31.0, "so2_ppb": None, "lat": 35.8251, "lon": 127.1492}
+
+
+STATION_FULL = {"nh3_ppm": 1.84, "h2s_ppm": 0.031, "voc_index": 112, "nox_index": 1, "temperature_c": -3.25,
+                "humidity_pct": 61.5, "pm1_0_ugm3": 8, "pm2_5_ugm3": 12, "pm10_ugm3": 18, "flags": 0}
+ST2 = {"fix_02": Station("fix_02", latitude=35.8251, longitude=127.1492, altitude_msl=41.0)}
+
+
+def test_station_extras_and_weather():
+    rows = to_server_records(rec_from(lc.TYPE_SAMPLE, 2, STATION_FULL, ST2), weather_ids={"fix_02": "FX-02"})
+    assert [r["kind"] for r in rows] == ["odor", "weather"]
+    odor, wx = rows
+    assert (odor["voc_index"], odor["nox_index"]) == (112, 1)
+    assert (odor["pm1_0_ugm3"], odor["pm2_5_ugm3"], odor["pm10_ugm3"]) == (8, 12, 18)
+    assert "tvoc_ppb" not in odor                 # SGP41 은 ppb 없음 -> 칸을 붙이지 않음
+    assert wx == {"kind": "weather", "sensor_id": "FX-02", "ts": "2026-10-10T05:12:33.000Z",
+                  "temp_c": -3.25, "humidity_pct": 61.5, "pressure_hpa": None, "lat": 35.8251, "lon": 127.1492}
+
+
+def test_weather_off_by_default_and_per_device():
+    assert [r["kind"] for r in to_server_records(rec_from(lc.TYPE_SAMPLE, 2, STATION_FULL, ST2))] == ["odor"]
+    other = to_server_records(rec_from(lc.TYPE_SAMPLE, 2, STATION_FULL, ST2), weather_ids={"fix_01": "FX-01"})
+    assert [r["kind"] for r in other] == ["odor"]
+    mob = to_server_records(rec_from(lc.TYPE_MOBILE, 1, MOBILE), weather_ids={"mob_01": "DX-01"})
+    assert [r["kind"] for r in mob] == ["odor", "battery", "weather"]
+    assert (mob[2]["temp_c"], mob[2]["humidity_pct"], mob[2]["pressure_hpa"]) == (23.1, 58.4, 1008.4)
+    assert mob[2]["alt_m"] == 20.1
+
+
+def test_invalid_flags_drop_only_their_fields():
+    f = dict(STATION_FULL, flags=lc.FLAGS["VOC_INVALID"] | lc.FLAGS["PM_INVALID"] | lc.FLAGS["TH_INVALID"])
+    rows = to_server_records(rec_from(lc.TYPE_SAMPLE, 2, f, ST2), weather_ids={"fix_02": "FX-02"})
+    assert [r["kind"] for r in rows] == ["odor"]
+    assert not {"voc_index", "nox_index", "pm2_5_ugm3"} & rows[0].keys() and rows[0]["nh3_ppb"] == 1840.0
+
+
+def test_extra_only_needs_standalone_flag():
+    f = dict(STATION_FULL, nh3_ppm=None, h2s_ppm=None)
+    assert to_server_records(rec_from(lc.TYPE_SAMPLE, 2, f, ST2)) == []
+    (odor,) = to_server_records(rec_from(lc.TYPE_SAMPLE, 2, f, ST2), extra_standalone=True)
+    assert odor["nh3_ppb"] is None and odor["voc_index"] == 112
+
+
+def test_warmup_keeps_weather():
+    f = dict(STATION_FULL, flags=lc.FLAGS["WARMUP"])
+    rows = to_server_records(rec_from(lc.TYPE_SAMPLE, 2, f, ST2), weather_ids={"fix_02": "FX-02"})
+    assert [r["kind"] for r in rows] == ["weather"]
+
+
+def test_parse_id_map():
+    from odor_gateway.forward import parse_id_map
+    assert parse_id_map("") == {}
+    assert parse_id_map(" fix_01=FX-01, mob_01=DX-01 ") == {"fix_01": "FX-01", "mob_01": "DX-01"}
+    with pytest.raises(ValueError):
+        parse_id_map("fix_01")
 
 
 @pytest.mark.parametrize("flag", ["WARMUP", "ZERO_CAL", "PURGE"])
