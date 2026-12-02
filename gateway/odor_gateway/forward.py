@@ -8,10 +8,17 @@ forward.py - 게이트웨이 기록을 관제 서버(odor_system)의 적재 API 
 
     odor_sample   -> odor    (DX-01, nh3/h2s ppm x 1000 -> ppb, so2 null, 드론 위치, alt_m = altitude_rel)
                   -> battery (DRN-01, voltage_v = drone.battery_voltage. 전압이 없으면 보내지 않음)
+                  -> weather (weather_ids 에 장비가 있을 때만. BME688 temp_c, humidity_pct, pressure_hpa + 드론 위치)
     station_sample-> odor    (FX-0N, 설치 좌표 lat/lon, alt_m 없음)
+                  -> weather (weather_ids 에 장비가 있을 때만. SHT31 temp_c, humidity_pct + 설치 좌표)
+
+odor 에는 VOC, 미세먼지 선택 칸(ODOR_EXTRA)도 붙인다. 서버에 칸이 생기기 전에는 서버가 무시하므로 미리 보내도 안전하다
+(odor_system 변경 요청 2026-12-02 (B)). NH3, H2S 가 없고 이 칸만 있는 odor 는 extra_standalone 일 때만 보낸다
+(서버가 칸을 만들기 전에는 '측정값이 하나도 없다' 로 거절되므로 기본은 끔).
+weather 는 서버에 등록된 장비만 받으므로 weather_ids (장비 ID -> 서버 weather ID) 로 켠 장비만 보낸다 (기본 없음).
     device_health -> 보내지 않음 (서버에 받을 곳이 없음)
 
-서버에 받을 칸이 없는 값(TVOC, eCO2, BME688, PM, flags)은 버린다. 원본은 gateway_*.jsonl 에 그대로 남는다.
+서버에 받을 칸이 없는 값(가스저항, NH3/H2S 원신호, flags 등)은 버린다. 원본은 gateway_*.jsonl 에 그대로 남는다.
 예열(WARMUP), 영점 보정(ZERO_CAL), 퍼지(PURGE) 중인 가스 값과 가짜 데이터(SIMULATED)는 보내지 않는다
 (서버가 flags 를 저장하지 못하므로). 단 dry_run (서버가 검증만 하고 저장 안 함) 일 때는 형식 확인용으로 모두 보낸다.
 
@@ -44,11 +51,51 @@ def _ppb(ppm):
     return None if ppm is None else round(ppm * 1000.0, 3)
 
 
-def to_server_records(rec: dict, send_all: bool = False) -> list[dict]:
-    """v0.2 기록 1건 -> 서버 레코드 0~2건. send_all 이면 flags 로 거르지 않는다 (dry_run 형식 확인용)"""
+# odor 선택 칸 -> 그 값을 무효로 만드는 flag. 키 이름은 v0.2 GasReading 과 서버 요청서 (B) 가 같다
+ODOR_EXTRA = {
+    "tvoc_ppb": "VOC_INVALID", "eco2_ppm": "VOC_INVALID",         # 드론 SGP30
+    "voc_index": "VOC_INVALID", "nox_index": "VOC_INVALID",       # 관측소 SGP41
+    "pm1_0_ugm3": "PM_INVALID", "pm2_5_ugm3": "PM_INVALID", "pm10_ugm3": "PM_INVALID",   # 관측소 PMS7003
+}
+
+
+def parse_id_map(text: str) -> dict[str, str]:
+    """'mob_01=DX-01,fix_01=FX-01' -> {'mob_01': 'DX-01', 'fix_01': 'FX-01'}. 빈 문자열이면 {}"""
+    out = {}
+    for item in (text or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        key, sep, val = item.partition("=")
+        if not sep or not key.strip() or not val.strip():
+            raise ValueError(f"장비 ID 짝은 '장비=서버ID' 형식이어야 한다: {item!r}")
+        out[key.strip()] = val.strip()
+    return out
+
+
+def _extras(g: dict, flags: int) -> dict:
+    return {k: g[k] for k, bad in ODOR_EXTRA.items() if g.get(k) is not None and not flags & FLAGS[bad]}
+
+
+def _weather(g: dict, flags: int, wid: str, ts: str, pos: dict) -> list[dict]:
+    if not wid or flags & FLAGS["TH_INVALID"]:
+        return []
+    wx = {"temp_c": g.get("temperature_c"), "humidity_pct": g.get("humidity_pct"), "pressure_hpa": g.get("pressure_hpa")}
+    if all(v is None for v in wx.values()):
+        return []
+    return [{"kind": "weather", "sensor_id": wid, "ts": ts, **wx, **pos}]
+
+
+def to_server_records(rec: dict, send_all: bool = False, weather_ids: dict | None = None,
+                      extra_standalone: bool = False) -> list[dict]:
+    """v0.2 기록 1건 -> 서버 레코드 0~3건.
+    send_all: flags 로 거르지 않는다 (dry_run 형식 확인용)
+    weather_ids: 장비 ID (mob_01, fix_01 ...) -> 서버 weather 장비 ID. 있는 장비만 온습도를 weather 로 보낸다
+    extra_standalone: NH3/H2S 없이 VOC, 미세먼지만 있어도 odor 를 보낸다 (서버에 칸이 생긴 뒤 켤 것)"""
     t = rec.get("type")
     if t not in ("odor_sample", "station_sample"):
         return []
+    weather_ids = weather_ids or {}
     g = rec["gas"]
     flags = 0 if send_all else g.get("flags", 0)
     if flags & FLAGS["SIMULATED"]:
@@ -59,22 +106,23 @@ def to_server_records(rec: dict, send_all: bool = False) -> list[dict]:
         pos = {"lat": d["latitude"], "lon": d["longitude"], "alt_m": d["altitude_rel"]}
         if pos["lat"] is None or pos["lon"] is None:
             pos = {}                                  # 위치를 모르면 위치 없이 (서버가 null 로 저장)
-        sid = SERVER_IDS.get(g["device_id"], g["device_id"])
-        gas = {"nh3_ppb": _ppb(g["nh3_ppm"]), "h2s_ppb": _ppb(g["h2s_ppm"]), "so2_ppb": None}
-        if not flags & NOT_OUTDOOR and any(v is not None for v in gas.values()):
-            out.append({"kind": "odor", "sensor_id": sid, "ts": rec["stamp"], **gas, **pos})
-        if d["battery_voltage"] is not None:
-            out.append({"kind": "battery", "drone_id": SERVER_IDS.get(rec["device_id"], rec["device_id"]),
-                        "ts": rec["stamp"], "voltage_v": d["battery_voltage"], "coulomb_ah": None,
-                        "current_a": None, "cell_temp_c": None, **pos})
+        dev = g["device_id"]
     else:
-        gas = {"nh3_ppb": _ppb(g["nh3_ppm"]), "h2s_ppb": _ppb(g["h2s_ppm"]), "so2_ppb": None}
-        if not flags & NOT_OUTDOOR and any(v is not None for v in gas.values()):
-            r = {"kind": "odor", "sensor_id": SERVER_IDS.get(rec["device_id"], rec["device_id"]),
-                 "ts": rec["stamp"], **gas}
-            if rec["latitude"] is not None and rec["longitude"] is not None:
-                r.update(lat=rec["latitude"], lon=rec["longitude"])
-            out.append(r)
+        pos = {}
+        if rec["latitude"] is not None and rec["longitude"] is not None:
+            pos = {"lat": rec["latitude"], "lon": rec["longitude"]}
+        dev = rec["device_id"]
+    sid = SERVER_IDS.get(dev, dev)
+    gas = {"nh3_ppb": _ppb(g["nh3_ppm"]), "h2s_ppb": _ppb(g["h2s_ppm"]), "so2_ppb": None}
+    extra = _extras(g, flags)
+    has_core = any(v is not None for v in gas.values())
+    if not flags & NOT_OUTDOOR and (has_core or (extra_standalone and extra)):
+        out.append({"kind": "odor", "sensor_id": sid, "ts": rec["stamp"], **gas, **extra, **pos})
+    if t == "odor_sample" and d["battery_voltage"] is not None:
+        out.append({"kind": "battery", "drone_id": SERVER_IDS.get(rec["device_id"], rec["device_id"]),
+                    "ts": rec["stamp"], "voltage_v": d["battery_voltage"], "coulomb_ah": None,
+                    "current_a": None, "cell_temp_c": None, **pos})
+    out += _weather(g, flags, weather_ids.get(dev, ""), rec["stamp"], pos)
     return out
 
 
@@ -82,10 +130,13 @@ class Forwarder:
     """spool 파일을 큐로 쓰고, 별도 스레드가 period_s 마다 묶어서 보낸다 (시리얼 수신을 막지 않게)"""
 
     def __init__(self, url: str, token: str, out_dir: Path, dry_run: bool = False,
-                 batch: int = 500, period_s: float = 5.0, timeout_s: float = 10.0, max_backoff_s: float = 60.0):
+                 batch: int = 500, period_s: float = 5.0, timeout_s: float = 10.0, max_backoff_s: float = 60.0,
+                 weather_ids: dict | None = None, extra_standalone: bool = False):
         self.url = (url + ("&" if "?" in url else "?") + "dry_run=1") if dry_run else url
         self.token = token
         self.dry_run = dry_run
+        self.weather_ids = dict(weather_ids or {})
+        self.extra_standalone = extra_standalone
         self.spool = Path(out_dir) / "forward_spool.jsonl"
         self.rejected_path = Path(out_dir) / "forward_rejected.jsonl"
         self.batch = batch
@@ -100,7 +151,8 @@ class Forwarder:
 
     # ---------------------------------------------------------------- 큐
     def submit(self, rec: dict):
-        rows = to_server_records(rec, send_all=self.dry_run)
+        rows = to_server_records(rec, send_all=self.dry_run, weather_ids=self.weather_ids,
+                                 extra_standalone=self.extra_standalone)
         if not rows:
             return
         with self.lock, open(self.spool, "a", encoding="utf-8") as f:

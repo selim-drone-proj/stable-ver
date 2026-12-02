@@ -125,11 +125,13 @@ def run(args) -> int:
     bridge = None
     fwd = None
     if args.forward_url:
-        from .forward import Forwarder
+        from .forward import Forwarder, parse_id_map
         token = os.environ.get("ODOR_INGEST_TOKEN", "")
         if not token:
             print("ODOR_INGEST_TOKEN 이 없어 서버가 거절합니다 (401). spool 에 쌓아 두고 계속 다시 보냅니다", file=sys.stderr)
-        fwd = Forwarder(args.forward_url, token, log.out, dry_run=args.forward_dry_run)
+        fwd = Forwarder(args.forward_url, token, log.out, dry_run=args.forward_dry_run,
+                        weather_ids=parse_id_map(args.forward_weather_ids),
+                        extra_standalone=args.forward_extra_only)
         fwd.start()
     if args.ros:
         from .ros_bridge import RosBridge     # ROS 가 있을 때만 import
@@ -209,6 +211,11 @@ def main(argv=None) -> int:
     ap.add_argument("--forward-url", help="관제 서버 적재 API (예: http://<서버>:8090/api/ingest). 토큰은 ODOR_INGEST_TOKEN")
     ap.add_argument("--forward-dry-run", action="store_true",
                     help="서버가 검증만 하고 저장하지 않게 (?dry_run=1). 이때는 가짜(SIMULATED) 데이터도 보낸다")
+    ap.add_argument("--forward-weather-ids", default="",
+                    help="온습도를 weather 로 보낼 장비와 서버 weather ID (예: fix_01=FX-01,fix_02=FX-02,mob_01=DX-01). "
+                         "서버에 weather 장비로 등록된 ID 만. 기본은 안 보냄")
+    ap.add_argument("--forward-extra-only", action="store_true",
+                    help="NH3/H2S 없이 VOC, 미세먼지만 있어도 odor 로 보낸다 (서버에 그 칸이 생긴 뒤 켤 것)")
     return run(ap.parse_args(argv))
 
 
